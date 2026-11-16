@@ -25,6 +25,14 @@ class CooperativeUnit(models.Model):
     contract_address = models.CharField(max_length=42, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(daily_quota_limit__gte=0),
+                name="positive_daily_quota",
+            ),
+        ]
+
 
 class ResourceNodePlot(models.Model):
     coop = models.ForeignKey(CooperativeUnit, on_delete=models.CASCADE, related_name="nodes")
@@ -33,6 +41,17 @@ class ResourceNodePlot(models.Model):
     crop_or_sector_type = models.CharField(max_length=64)
     allocated_share_pct = models.FloatField(default=10.0)
     is_valve_or_dispatch_active = models.BooleanField(default=False)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(
+                    allocated_share_pct__gte=0,
+                    allocated_share_pct__lte=100,
+                ),
+                name="valid_allocated_share",
+            ),
+        ]
 
 
 class TelemetryReading(models.Model):
@@ -76,6 +95,17 @@ class AgentLoopExecution(models.Model):
     final_recommendation = models.TextField()
     confidence_score = models.FloatField()
     created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(
+                    confidence_score__gte=0,
+                    confidence_score__lte=1,
+                ),
+                name="valid_confidence_score",
+            ),
+        ]
 
 
 class OnChainZKReceipt(models.Model):
