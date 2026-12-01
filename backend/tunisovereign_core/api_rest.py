@@ -278,13 +278,17 @@ def darja_intent_webhook(request):
     from agent.langgraph_agent import run_sovereign_agent_loop  # lazy: heavy deps
 
     d = ser.validated_data
-    state_out = run_sovereign_agent_loop({
-        **d,
-        "parsed_intent": {},
-        "anomaly_report": {},
-        "mcp_allocation": {},
-        "zk_receipt": {},
-        "skills_trace": [],
-        "final_explanation": "",
-    })
+    try:
+        state_out = run_sovereign_agent_loop({
+            **d,
+            "parsed_intent": {},
+            "anomaly_report": {},
+            "mcp_allocation": {},
+            "zk_receipt": {},
+            "skills_trace": [],
+            "final_explanation": "",
+        })
+    except Exception as exc:  # noqa: BLE001  (agent is rebuilt as a real LangGraph in Week 3)
+        return Response({"detail": f"Agent loop unavailable: {type(exc).__name__}"},
+                        status=status.HTTP_503_SERVICE_UNAVAILABLE)
     return Response(state_out, status=status.HTTP_200_OK)

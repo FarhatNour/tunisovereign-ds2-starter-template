@@ -122,3 +122,85 @@ class DarjaIntentTests(BaseAPITest):
         self.login("farmer")
         r = self.client.post("/api/v1/darja-intent/", {"darja_input": "x", "moisture_pct": 500})
         self.assertEqual(r.status_code, 400)
+
+
+# ============================================================================
+# gRPC ingestion (real in-process server on an ephemeral port)
+# ============================================================================
+import grpc
+from concurrent import futures
+from django.test import TransactionTestCase
+
+from grpc_service import tunisovereign_pb2 as pb2, tunisovereign_pb2_grpc as pb2_grpc
+from grpc_service.servicer import TelemetryIngestServicer
+from grpc_service.signing import sign_packet
+from simulator.tunisian_simulator import generate_packets, GOVERNORATE_NODES
+
+
+class GrpcIngestionTests(TransactionTestCase):
+    def setUp(self):
+        owner = StakeholderUser.objects.create_user(username="o", password="x" * 12, role=Role.COOP_MEMBER)
+        for n in GOVERNORATE_NODES:
+            coop, _ = CooperativeUnit.objects.get_or_create(
+                name=f"GDA {n['governorate']}", governorate=n["governorate"], defaults={"daily_quota_limit": 4000})
+            ResourceNodePlot.objects.create(coop=coop, owner=owner, node_code=n["node_code"], crop_or_sector_type="olive")
+        self.agent_calls = []
+        self.server = grpc.server(futures.ThreadPoolExecutor(max_workers=4))
+        pb2_grpc.add_TelemetryIngestServiceServicer_to_server(
+            TelemetryIngestServicer(agent_runner=lambda st: self.agent_calls.append(st) or
+                                    {"zk_receipt": {"tx_hash": "0xabc"}}), self.server)
+        port = self.server.add_insecure_port("localhost:0")
+        self.server.start()
+        self.channel = grpc.insecure_channel(f"localhost:{port}")
+        self.stub = pb2_grpc.TelemetryIngestServiceStub(self.channel)
+
+    def tearDown(self):
+        self.channel.close()
+        self.server.stop(0)
+
+    def stream(self, packets):
+        return self.stub.StreamTelemetry(iter([pb2.TelemetryPacket(
+            node_code=p["node_code"], governorate=p["governorate"], metric_type=p["metric_type"],
+            value=p["value"], iso_timestamp=p["iso_timestamp"], signature_hmac=p["signature_hmac"])
+            for p in packets]))
+
+    def test_stream_persists_readings_with_grpc_protocol(self):
+        packets = generate_packets(hours=6, inject_anomaly_at_hour=None)
+        ack = self.stream(packets)
+        self.assertEqual(ack.accepted_count, len(packets))
+        self.assertEqual(ack.rejected_count, 0)
+        self.assertFalse(ack.anomaly_triggered)
+        self.assertEqual(TelemetryReading.objects.count(), len(packets))
+        self.assertEqual(set(TelemetryReading.objects.values_list("ingestion_protocol", flat=True)), {"gRPC"})
+
+    def test_injected_anomaly_triggers_agent_once(self):
+        ack = self.stream(generate_packets(hours=24, inject_anomaly_at_hour=14))
+        self.assertTrue(ack.anomaly_triggered)
+        self.assertTrue(ack.agent_thread_id.startswith("grpc-auto-KAS-"))
+        self.assertEqual(len(self.agent_calls), 1)
+
+    def test_bad_signature_and_unknown_node_are_rejected(self):
+        good = generate_packets(hours=1, inject_anomaly_at_hour=None)[0]
+        forged = dict(good, value=10.0)  # signature no longer matches
+        ghost_sig = sign_packet("GHOST-01", "Kasserine", "MOISTURE", 50.0, good["iso_timestamp"])
+        ghost = dict(good, node_code="GHOST-01", value=50.0, signature_hmac=ghost_sig)
+        ack = self.stream([good, forged, ghost])
+        self.assertEqual((ack.accepted_count, ack.rejected_count), (1, 2))
+
+    def test_urgent_audit(self):
+        ok = self.stub.TriggerUrgentAudit(pb2.AuditRequest(node_code=GOVERNORATE_NODES[0]["node_code"], reason="leak"))
+        self.assertEqual((ok.status, ok.tx_hash), ("VERIFIED_AND_ANCHORED", "0xabc"))
+        with self.assertRaises(grpc.RpcError) as ctx:
+            self.stub.TriggerUrgentAudit(pb2.AuditRequest(node_code="GHOST", reason="x"))
+        self.assertEqual(ctx.exception.code(), grpc.StatusCode.NOT_FOUND)
+
+    def test_agent_failure_does_not_break_ingestion(self):
+        self.server.stop(0)
+        self.server = grpc.server(futures.ThreadPoolExecutor(max_workers=2))
+        def boom(_): raise RuntimeError("agent down")
+        pb2_grpc.add_TelemetryIngestServiceServicer_to_server(TelemetryIngestServicer(agent_runner=boom), self.server)
+        port = self.server.add_insecure_port("localhost:0"); self.server.start()
+        self.stub = pb2_grpc.TelemetryIngestServiceStub(grpc.insecure_channel(f"localhost:{port}"))
+        ack = self.stream(generate_packets(hours=24, inject_anomaly_at_hour=14))
+        self.assertTrue(ack.anomaly_triggered)
+        self.assertGreater(TelemetryReading.objects.count(), 0)
