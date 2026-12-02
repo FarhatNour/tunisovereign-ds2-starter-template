@@ -1,0 +1,41 @@
+@startuml sequence_grpc_pipeline
+title Sequence 2 - End-to-end closed loop: telemetry -> anomaly -> agent -> on-chain proof
+skinparam shadowing false
+skinparam sequenceMessageAlign center
+participant "Telemetry\nSimulator" as S
+participant "gRPC Servicer\n(grpc_service)" as G
+database "PostgreSQL" as DB
+participant "ML Anomaly\n(IsolationForest)" as ML
+participant "LangGraph\nAgent Loop" as AG
+participant "FastMCP Server\n+ 3 Skills" as MCP
+participant "Web3.py" as W
+participant "TuniSovereignLedger.sol\n(Anvil / L2)" as SC
+participant "n8n\n(boundary)" as N
+participant "Dashboard / GraphQL" as D
+
+== Implemented in Week 1 ==
+S -> G : StreamTelemetry(stream TelemetryPacket)\nHMAC-signed, HTTP/2 binary
+loop for each packet
+  G -> G : verify HMAC, metric, range, node
+  G -> DB : bulk_create TelemetryReading (protocol = gRPC)
+end
+G --> S : IngestAck(accepted, rejected, anomaly_triggered, thread_id)
+
+== Planned: Weeks 2-4 ==
+G -> ML : score window of readings
+ML -> DB : INSERT AnomalyAndForecastEvent (severity, score)
+ML -> AG : CRITICAL anomaly -> start thread (PostgreSQL checkpoint)
+loop Plan -> Act -> Observe until policy-compliant
+  AG -> MCP : resource quota-policy + tool compute_evapotranspiration_allocation
+  MCP --> AG : allocation, within_quota
+  AG -> AG : policy gate (if breach -> re-plan / cap allocation)
+end
+AG -> MCP : ZK skill: commitment C = H(node || reading || quota || salt)
+AG -> W : anchorZKSettlement(C, governorate, thread, allocated, max_quota)
+W -> SC : transaction
+SC -> SC : require(allocated <= max_quota)
+SC --> W : tx_hash, block_number
+W -> DB : INSERT OnChainZKReceipt + AgentLoopExecution
+AG -> N : webhook (tx_hash) -> Darja SMS + auditor slip
+D -> DB : GraphQL / SSE read (map, charts, trace, receipt verifier)
+@enduml

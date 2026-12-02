@@ -87,6 +87,10 @@ class AnomalyAndForecastEvent(models.Model):
 
 class AgentLoopExecution(models.Model):
     thread_id = models.CharField(max_length=64, db_index=True)
+    node = models.ForeignKey(
+        ResourceNodePlot, null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="agent_executions",
+    )
     trigger_source = models.CharField(max_length=64)
     darja_transcript = models.TextField(blank=True)
     parsed_intent_json = models.JSONField(default=dict)

@@ -1,4 +1,16 @@
-version: '3.9'
+# One command:  docker compose up --build
+# Starts Postgres, Redis, Anvil, the Django API (REST + GraphQL), the gRPC server,
+# a simulator run that streams telemetry, the Streamlit dashboard and n8n.
+x-app-env: &app-env
+  env_file:
+    - .env.example                # safe defaults so a fresh clone runs with zero setup
+    - path: .env                  # your own overrides (git-ignored), optional
+      required: false
+  environment: &app-vars
+    POSTGRES_HOST: db
+    REDIS_URL: redis://redis:6379/0
+    WEB3_RPC_URL: http://anvil-blockchain:8545
+    DJANGO_ALLOWED_HOSTS: localhost,127.0.0.1,backend
 
 services:
   db:
@@ -9,6 +21,13 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
     ports:
       - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-tunisovereign_db}"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
 
   redis:
     image: redis:7-alpine
@@ -21,15 +40,57 @@ services:
     ports:
       - "8545:8545"
 
+  backend:                        # Django 6: REST /api/, GraphQL /graphql/, admin /admin/
+    build: .
+    <<: *app-env
+    working_dir: /app/backend
+    command: >
+      sh -c "python manage.py migrate --noinput &&
+             python manage.py seed_demo &&
+             python manage.py runserver 0.0.0.0:8000 --noreload"
+    ports:
+      - "8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/admin/login/')"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 10s
+
+  grpc:                           # binary telemetry ingestion on :50051
+    build: .
+    <<: *app-env
+    working_dir: /app
+    command: python grpc_service/server.py
+    ports:
+      - "50051:50051"
+    depends_on:
+      backend:
+        condition: service_healthy
+
+  simulator:                      # streams one signed 24 h scenario (with an injected anomaly) then exits
+    build: .
+    <<: *app-env
+    working_dir: /app
+    command: >
+      sh -c "sleep 5 &&
+             python simulator/tunisian_simulator.py --target grpc:50051 --delay 0.02"
+    restart: "no"
+    depends_on:
+      - grpc
+
   dashboard:
     build: .
+    <<: *app-env
+    working_dir: /app
     command: streamlit run dashboard/streamlit_command_center.py --server.port 8501 --server.address 0.0.0.0
-    env_file:
-      - .env.example
     ports:
       - "8501:8501"
     depends_on:
-      - db
+      - backend
       - redis
       - anvil-blockchain
 
@@ -42,3 +103,6 @@ services:
       - "5678:5678"
     volumes:
       - ./workflows:/home/node/.n8n/workflows
+
+volumes:
+  pgdata:

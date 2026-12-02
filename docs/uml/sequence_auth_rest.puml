@@ -1,0 +1,45 @@
+@startuml sequence_auth_rest
+title Sequence 1 - JWT authentication and role-scoped REST/GraphQL access (implemented)
+skinparam sequenceMessageAlign center
+skinparam shadowing false
+actor "Farmer\n(COOP_MEMBER)" as U
+participant "Dashboard / Client" as C
+participant "DRF Auth Views\n(api_rest.py)" as A
+participant "SimpleJWT" as J
+participant "ViewSets +\nPermission classes" as V
+participant "GraphQL gateway\n(schema_graphql.py)" as G
+database "PostgreSQL" as DB
+
+== Registration (public) ==
+U -> C : username, password, governorate
+C -> A : POST /api/auth/register/
+A -> A : validate password + wallet format
+A -> DB : INSERT StakeholderUser(role = COOP_MEMBER)
+note right: role is forced server-side;\nonly NATIONAL_ADMIN can promote
+A --> C : 201 Created
+
+== Login ==
+C -> A : POST /api/auth/login/
+A -> J : authenticate + build token
+J -> J : claims: role, governorate,\nwallet_address, preferred_dialect
+A --> C : 200 {access, refresh}
+
+== Role-scoped REST read ==
+C -> V : GET /api/v1/telemetry/?metric_type=TEMP\nAuthorization: Bearer <access>
+V -> J : verify signature + expiry
+V -> V : IsCoopMember? -> scope queryset\nto user.governorate
+V -> DB : SELECT ... WHERE node.coop.governorate = :gov
+V --> C : 200 paginated JSON
+C -> V : GET /api/v1/anomalies/
+V --> C : 403 (IsRegionalAuditor required)
+
+== Same JWT on GraphQL ==
+C -> G : POST /graphql/ { cooperatives { nodes { ... } } }
+G -> J : verify JWT (async)
+G -> DB : 1 query per level through DataLoaders (no N+1)
+G --> C : 200 nested tree\n(anomalies hidden for COOP_MEMBER)
+
+== Refresh ==
+C -> A : POST /api/auth/refresh/ {refresh}
+A --> C : 200 {access}
+@enduml

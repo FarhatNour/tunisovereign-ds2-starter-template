@@ -260,8 +260,7 @@ class OnChainZKReceiptViewSet(ScopedByGovernorateMixin, viewsets.ReadOnlyModelVi
     queryset = OnChainZKReceipt.objects.select_related("agent_execution").order_by("-block_number")
     serializer_class = OnChainZKReceiptSerializer
     permission_classes = [IsCoopMember]
-    # receipts carry no governorate column: coop members see receipts via public_inputs_json
-    governorate_lookup = "public_inputs_json__governorate"
+    governorate_lookup = "agent_execution__node__coop__governorate"
     filterset_fields = ["network_name", "is_verified_on_chain"]
 
 

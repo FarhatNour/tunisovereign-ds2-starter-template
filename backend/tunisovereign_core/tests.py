@@ -204,3 +204,98 @@ class GrpcIngestionTests(TransactionTestCase):
         ack = self.stream(generate_packets(hours=24, inject_anomaly_at_hour=14))
         self.assertTrue(ack.anomaly_triggered)
         self.assertGreater(TelemetryReading.objects.count(), 0)
+
+
+# ============================================================================
+# GraphQL gateway
+# ============================================================================
+import json
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
+from django.utils import timezone
+
+from .models import AgentLoopExecution, OnChainZKReceipt
+
+TREE_QUERY = """
+{ cooperatives { name governorate
+    nodes { nodeCode
+      latestAnomalies { severity anomalyType }
+      agentExecutions { threadId zkReceipt { txHash isVerifiedOnChain } } } } }
+"""
+
+
+class GraphQLTests(BaseAPITest):
+    def gql(self, query, **variables):
+        r = self.client.post("/graphql/", data=json.dumps({"query": query, "variables": variables}),
+                             content_type="application/json")
+        self.assertEqual(r.status_code, 200, r.content)
+        return r.json()
+
+    def add_chain(self, node, n_anomalies=12):
+        for i in range(n_anomalies):
+            AnomalyAndForecastEvent.objects.create(node=node, anomaly_type="LEAK", severity="MEDIUM",
+                                                   isolation_forest_score=-0.1 * i)
+        ex = AgentLoopExecution.objects.create(node=node, thread_id=f"t-{node.node_code}",
+                                               trigger_source="gRPC_Anomaly", final_recommendation="ok",
+                                               confidence_score=0.9)
+        OnChainZKReceipt.objects.create(agent_execution=ex, zk_commitment_hash="0x" + node.node_code.ljust(64, "0"),
+                                        tx_hash="0xtx" + node.node_code.ljust(62, "0"), block_number=1)
+
+    def test_requires_jwt(self):
+        out = self.gql("{ cooperatives { name } }")
+        self.assertIn("errors", out)
+        self.assertIsNone(out["data"])
+
+    def test_auditor_gets_full_tree_in_one_roundtrip(self):
+        self.add_chain(self.node)
+        self.login("auditor")
+        out = self.gql(TREE_QUERY)
+        self.assertNotIn("errors", out, out)
+        kas = next(c for c in out["data"]["cooperatives"] if c["governorate"] == "Kasserine")
+        node = kas["nodes"][0]
+        self.assertEqual(len(node["latestAnomalies"]), 10)          # capped at the 10 latest
+        self.assertTrue(node["agentExecutions"][0]["zkReceipt"]["txHash"].startswith("0xtx"))
+
+    def test_no_n_plus_one(self):
+        """Query count must not grow with the number of nodes/executions."""
+        self.add_chain(self.node)
+        self.login("auditor")
+        with CaptureQueriesContext(connection) as few:
+            self.gql(TREE_QUERY)
+        for i in range(8):
+            extra = ResourceNodePlot.objects.create(coop=self.kas_coop, owner=self.farmer,
+                                                    node_code=f"KAS-X{i}", crop_or_sector_type="olive")
+            self.add_chain(extra, 3)
+        with CaptureQueriesContext(connection) as many:
+            out = self.gql(TREE_QUERY)
+        kas = next(c for c in out["data"]["cooperatives"] if c["governorate"] == "Kasserine")
+        self.assertEqual(len(kas["nodes"]), 9)
+        self.assertEqual(len(many), len(few), "query count grew with data -> N+1")
+
+    def test_coop_member_scoped_and_blind_to_anomalies(self):
+        self.add_chain(self.node)
+        self.login("farmer")
+        out = self.gql(TREE_QUERY)
+        self.assertEqual([c["governorate"] for c in out["data"]["cooperatives"]], ["Kasserine"])
+        node = out["data"]["cooperatives"][0]["nodes"][0]
+        self.assertEqual(node["latestAnomalies"], [])
+        self.assertEqual(node["agentExecutions"], [])
+
+    def test_zk_receipts_query_is_scoped(self):
+        far_ex = AgentLoopExecution.objects.create(node=self.far_node, thread_id="far", trigger_source="x",
+                                                   final_recommendation="ok", confidence_score=0.5)
+        OnChainZKReceipt.objects.create(agent_execution=far_ex, zk_commitment_hash="0x" + "f" * 64,
+                                        tx_hash="0x" + "e" * 64, block_number=2)
+        self.add_chain(self.node)
+        self.login("farmer")
+        mine = self.gql("{ zkReceipts { txHash } }")["data"]["zkReceipts"]
+        self.assertEqual(len(mine), 1)
+        self.login("auditor")
+        self.assertEqual(len(self.gql("{ zkReceipts { txHash } }")["data"]["zkReceipts"]), 2)
+
+    def test_latest_telemetry(self):
+        TelemetryReading.objects.create(node=self.node, timestamp=timezone.now(), metric_type="MOISTURE", value=47.5)
+        self.login("farmer")
+        rows = self.gql('{ latestTelemetry(nodeCode: "KAS-01") { value metricType } }')["data"]["latestTelemetry"]
+        self.assertEqual(rows, [{"value": 47.5, "metricType": "MOISTURE"}])
+        self.assertEqual(self.gql('{ latestTelemetry(nodeCode: "GAF-01") { value } }')["data"]["latestTelemetry"], [])
